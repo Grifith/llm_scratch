@@ -1,0 +1,18 @@
+[project]
+name = "tinygpt"
+version = "0.1.0"
+description = "A tiny GPT-style language model trained from scratch with TensorFlow/Keras, for learning."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10,<3.13"
+# Exact pins live in requirements.txt (direct) and requirements-lock.txt (full tree).
+dependencies = ["tensorflow==2.20.0", "keras==3.16.0", "numpy==2.5.5"]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]

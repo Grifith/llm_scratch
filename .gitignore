@@ -1,0 +1,27 @@
+# Python environments
+.venv/
+.venv-*/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Training outputs and checkpoints
+runs/
+checkpoints/
+*.weights.h5
+*.keras
+*.h5
+metrics.jsonl
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Local Claude Code settings
+.claude/settings.local.json

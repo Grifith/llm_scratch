@@ -1,0 +1,6 @@
+# Tested with Python 3.12 on macOS arm64 (Apple Silicon), CPU only.
+# Full transitive lock: requirements-lock.txt
+tensorflow==2.20.0
+keras==3.16.0
+numpy==2.5.5
+pytest==9.2.0
