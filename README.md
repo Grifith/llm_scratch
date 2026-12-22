@@ -21,10 +21,11 @@ implementation, and no code is copied from it.
 4. [How it works](#how-it-works): tokens, windows, model, training, generation
 5. [Observed results](#observed-results): pretraining
 6. [Fine-tuning](#fine-tuning): full, freeze, LoRA, Delta-LoRA, DoRA, instruction tuning
-7. [Reference: every linear operation](#reference-every-linear-operation)
-8. [Reference: metrics](#reference-metrics)
-9. [Limitations](#limitations)
-10. [Project layout](#project-layout)
+7. [Reinforcement learning from rewards](#reinforcement-learning-from-rewards): reward model, GRPO, DPO
+8. [Reference: every linear operation](#reference-every-linear-operation)
+9. [Reference: metrics](#reference-metrics)
+10. [Limitations](#limitations)
+11. [Project layout](#project-layout)
 
 ## Pipeline at a glance
 
@@ -52,7 +53,11 @@ implementation, and no code is copied from it.
 | generate | `python -m tinygpt.generate` | `generate.py` | text |
 | fine-tune | `python -m tinygpt.finetune` | `finetune.py`, `peft.py`, `instruct.py` | merged checkpoint + `finetune_delta.npz` |
 | compare | `python -m tinygpt.compare` | `compare.py` | `runs/ft/compare.md` |
-| test | `python -m pytest` | `tests/` | 54 tests |
+| reward model | `python -m tinygpt.reward_model` | `reward_model.py`, `rewards.py` | `runs/rl/rm/` |
+| GRPO | `python -m tinygpt.grpo` | `grpo.py`, `rl.py` | RL-tuned checkpoint |
+| DPO | `python -m tinygpt.dpo` | `dpo.py` | preference-tuned checkpoint |
+| RL compare | `python -m tinygpt.rl_compare` | `rl_compare.py` | `runs/rl/rl_compare.md` |
+| test | `python -m pytest` | `tests/` | 71 tests |
 
 ---
 
@@ -565,6 +570,210 @@ sea words) but still mixes in fable habits ("said").
 
 ---
 
+## Reinforcement learning from rewards
+
+Code: `tinygpt/rewards.py` (reward system), `tinygpt/reward_model.py`,
+`tinygpt/grpo.py`, `tinygpt/dpo.py`, `tinygpt/rl.py` (shared pieces).
+
+Supervised fine-tuning (SFT) copies demonstrations: "here is the right
+answer, predict it". Reinforcement learning instead lets the model **try**,
+**scores** what it produced, and makes high-scoring behavior more likely.
+That is how chat models are aligned (RLHF) and how reasoning models are
+trained on checkable answers (RL with verifiable rewards). This project
+runs the whole loop on the instruction task, where every answer can be
+checked.
+
+```
+            ┌───────────── rollout ─────────────┐
+ prompt ──► │ policy samples G answers          │──► reward system ──► advantages ──► policy update
+            └───────────────────────────────────┘   (rule or learned)  (vs. group mean)  (+ KL to SFT)
+                          ▲                                                                   │
+                          └───────────────────────────────────────────────────────────────────┘
+```
+
+### The reward system (`rewards.py`)
+
+| reward | how it scores an answer | when you'd use it |
+|---|---|---|
+| **Rule-based** (verifiable) | `1.0` for an exact match; otherwise `0.5 × similarity` (difflib ratio, partial credit); `−0.2` if the answer never ends with a newline | When correctness can be checked by code (math answers, unit tests, formats) |
+| **Learned reward model** | A transformer backbone (initialized from the SFT model) plus a `Dense(128 → 1)` head on the last real token's hidden state, trained on preference pairs | When only comparisons exist ("A is better than B"), as in RLHF |
+
+**Preference pairs** pair the correct answer (*chosen*) with a realistic
+mistake (*rejected*): a dropped word, an extra word, a wrong word, a typo, a
+doubled answer, or a truncated one. The reward model learns from them with
+the **Bradley–Terry** loss:
+
+```
+loss = −log σ( r(prompt, chosen) − r(prompt, rejected) )
+```
+
+Only *differences* in reward matter. That suits GRPO, which normalizes
+rewards within each group anyway.
+
+### GRPO: Group Relative Policy Optimization (`grpo.py`)
+
+From DeepSeekMath (Shao et al., 2024, arXiv:2402.03300), Eq. 3–4 and §4.1.2:
+
+1. **Rollout:** take P prompts and sample G answers for each (default P = 8,
+   G = 8, so 64 answers per step).
+2. **Reward:** score every answer.
+3. **Advantage:** `Â_i = (r_i − mean(r_group)) / std(r_group)`. Each answer is
+   compared with its siblings for the same prompt, so the group is the
+   baseline and no separate value network is needed (unlike PPO). Every
+   token of an answer gets the same `Â_i`. A group whose answers all score
+   the same carries no signal.
+4. **Update:** maximize, averaged per token and then per answer,
+
+   ```
+   min( ρ·Â , clip(ρ, 1−ε, 1+ε)·Â )  −  β · KL(π ‖ π_ref)
+   ρ = π_θ(token) / π_old(token)               probability ratio vs. the sampling policy
+   KL ≈ π_ref/π_θ − log(π_ref/π_θ) − 1          k3 estimator, always ≥ 0
+   ```
+
+   **Clipping** (ε = 0.2) limits how far one batch can move the policy.
+   **KL to the frozen SFT reference** (β = 0.04, the paper's value) stops the
+   policy drifting into text that games the reward. The update repeats μ = 2
+   times per rollout; on the first pass ρ = 1 exactly.
+
+Shapes for one step: answers are right-padded into `x, y: (64, 64)`; `mask
+(64, 64)` marks answer tokens; per-token log-probs `(64, 64)`; advantages
+`(64,)`, broadcast to `(64, 1)`.
+
+### DPO: Direct Preference Optimization (`dpo.py`)
+
+From Rafailov et al., 2023 (arXiv:2305.18290). It skips sampling, the reward
+model and the RL loop. The policy itself defines an implicit reward,
+`r(x, y) = β·(log π(y|x) − log π_ref(y|x))`, which is plugged into the same
+Bradley–Terry loss:
+
+```
+loss = −log σ( β·[log π(y_c) − log π_ref(y_c)]  −  β·[log π(y_r) − log π_ref(y_r)] )
+```
+
+`--sft-weight α` adds `α · NLL(chosen)` per token (RPO, Pang et al., 2024),
+an anchor that stops the chosen answer's own probability from falling.
+
+### Commands
+
+```bash
+# 0. starting policy: instruction tuning, 500 steps
+python -m tinygpt.finetune --base runs/tiny --task instruct --method lora \
+    --targets all --rank 8 --alpha 16 --steps 500 --eval-interval 250 --out-dir runs/rl/sft
+
+# 1. reward model on preference pairs
+python -m tinygpt.reward_model --init runs/rl/sft --out-dir runs/rl/rm
+
+# 2. GRPO with the rule reward, or with the learned reward model
+python -m tinygpt.grpo --sft runs/rl/sft --reward rule  --learning-rate 3e-4 --steps 300 --out-dir runs/rl/grpo_rule
+python -m tinygpt.grpo --sft runs/rl/sft --reward model --reward-model runs/rl/rm \
+    --learning-rate 3e-4 --steps 300 --out-dir runs/rl/grpo_rm
+
+# 3. DPO on the same kind of preference pairs
+python -m tinygpt.dpo --sft runs/rl/sft --learning-rate 3e-5 --out-dir runs/rl/dpo
+python -m tinygpt.dpo --sft runs/rl/sft --sft-weight 1.0 --out-dir runs/rl/dpo_sft
+
+# everything above plus a no-KL ablation, one table (~15 min)
+python -m tinygpt.rl_compare --base runs/tiny
+
+# try an RL-tuned model
+python -m tinygpt.generate --checkpoint runs/rl/grpo_rule \
+    --prompt 'Repeat; green wolf crow\nAnswer; ' --stop '\n'
+```
+
+Every stage rebuilds the SFT model's exact train/validation split, so the
+validation phrases stay unseen through SFT, the reward model, GRPO and DPO.
+
+### Main options
+
+| command | flag | default | meaning |
+|---|---|---|---|
+| `grpo` | `--reward` | `rule` | `rule` or `model` (needs `--reward-model DIR`) |
+| | `--group-size` / `--prompts-per-step` | `8` / `8` | G answers per prompt, P prompts per step |
+| | `--beta` | `0.04` | KL coefficient (0 = no anchor) |
+| | `--clip-eps` / `--ppo-epochs` | `0.2` / `2` | PPO clipping ε, update passes μ per rollout |
+| | `--temperature` | `1.0` | sampling temperature for rollouts |
+| | `--learning-rate` | `1e-3` | **use 3e-4**: 1e-3 drifted and lowered exact match |
+| | `--method`, `--rank`, `--alpha`, `--targets` | `lora`, 8, 16, `all` | which parameters RL may change |
+| `reward_model` | `--pairs-per-example`, `--steps` | `2`, `300` | training pairs per example, optimizer steps |
+| `dpo` | `--beta`, `--learning-rate` | `0.1`, `3e-4` | **use 3e-5** for plain DPO; see the results |
+| | `--sft-weight` | `0` | NLL(chosen) anchor weight |
+
+### RL metrics
+
+| metric | meaning |
+|---|---|
+| exact match / val reward | Greedy answers on the 120 held-out phrases, scored by exact match and by the rule reward |
+| rollout reward vs. rule reward | The reward the policy was trained on vs. the true rule score of the same samples. With a learned reward model, a gap between them is the proxy problem. |
+| KL to SFT | k3 estimate on sampled held-out answers: how far the policy moved from its starting point |
+| clip fraction | Share of answer tokens whose ratio left [1−ε, 1+ε] |
+| zero-signal groups | Share of groups whose answers all got the same reward (no gradient) |
+| pairwise accuracy | Reward model: how often it ranks chosen above rejected on held-out pairs, overall and per corruption type |
+| DPO preference accuracy / implicit rewards | How often the policy's implicit reward prefers chosen, and the mean implicit reward of each side |
+
+### Observed RL results
+
+Run on 2026-12-22, same machine, seed 42, from `python -m tinygpt.rl_compare --base runs/tiny`.
+The SFT starting policy is LoRA r=8 on all projections, 500 steps. GRPO
+runs 300 steps × 64 sampled answers = 19,200 rollouts. Metrics come from
+greedy answers on the 120 held-out phrases.
+
+| stage | exact match ↑ | Repeat | Last word | val reward ↑ | KL to SFT | fables ppl ↓ | train s |
+|---|---|---|---|---|---|---|---|
+| *SFT starting policy* | 0.392 | 0.117 | 0.667 | 0.621 | 0 | 27.7 | – |
+| **GRPO, rule reward** | 0.458 | 0.183 | 0.733 | 0.671 | 0.102 | 35.5 | 225 |
+| GRPO, learned reward model | **0.008** | 0.017 | 0.000 | 0.205 | 1.053 | 34.8 | 254 |
+| GRPO, rule reward, no KL (β = 0) | 0.458 | 0.167 | 0.750 | 0.665 | 0.143 | 42.2 | 214 |
+| DPO (lr 3e-5) | 0.367 | 0.083 | 0.650 | 0.607 | 0.108 | 48.2 | 25 |
+| DPO + NLL(chosen) anchor | **0.475** | 0.183 | 0.767 | 0.689 | 0.206 | 319.0 | 24 |
+
+Reward model: 0.848 pairwise accuracy on held-out pairs (chance 0.5). By
+corruption type: doubled 1.00, dropped word 1.00, extra word 1.00,
+truncated 0.92, **typo 0.65, wrong word 0.66**.
+
+What the numbers show:
+
+1. **RL with a verifiable reward works.** GRPO raised exact match from 0.392
+   to 0.458, and the true reward of its own samples climbed steadily (0.45
+   at step 50 to 0.56 at step 300). It never sees a correct answer. It only
+   sees scores of its own attempts.
+2. **Reward hacking (Goodhart's law).** With the learned reward model, the
+   optimized reward rose from 1.85 to 2.35 while the true rule reward fell
+   from 0.45 to 0.18 and exact match collapsed to 0.008. The policy found
+   the reward model's blind spot. The RM can't reliably tell a right word
+   from a wrong one (0.66), so the policy answers with a short, well-formed
+   word whatever the prompt:
+
+   ```
+   Last word; king before -> kees        (expected: before)
+   Last word; bone bowl   -> kees        (expected: bowl)
+   Repeat; am year        -> all lear    (expected: am year)
+   ```
+
+   This is why RLHF systems watch held-out metrics, keep KL penalties, and
+   retrain reward models on the policy's own outputs.
+3. **The KL anchor limits drift.** Without it (β = 0), exact match was the
+   same, but the policy moved further from SFT (KL 0.143 vs 0.102) and forgot
+   more of the fables (perplexity 42.2 vs 35.5).
+4. **Plain DPO can make things worse.** At a learning rate of 3e-4 (tried
+   while developing; not in the table), exact match fell to 0.19 while
+   preference accuracy reached 88%. The *chosen* answers' implicit reward
+   went negative: the model lowered both answers, the rejected one faster
+   ("likelihood displacement"). At 3e-5 it is stable but still slightly
+   below SFT (0.367).
+5. **Anchoring DPO helps, with a caveat.** Adding NLL(chosen) gave the best
+   exact match (0.475) in 1/10 of GRPO's time, because it needs no sampling.
+   But that anchor *is* supervised training on correct answers, so part of
+   the gain is extra SFT. It also forgot the fables badly (perplexity 319).
+6. **RL sharpens, it doesn't create.** Starting GRPO from a weaker SFT model
+   (250 steps, 8% exact match; tried while developing) gave little: only
+   2–5% of samples were correct, so most groups had no winner to reinforce.
+   RL works best when the model already sometimes succeeds.
+
+These are single-seed runs on a tiny synthetic task. Treat gaps of a few
+points (0.458 vs 0.475) as noise.
+
+---
+
 ## Reference: every linear operation
 
 Shapes use the default model: batch **B**, sequence length **T = 64**,
@@ -672,6 +881,12 @@ Every evaluation is appended to `metrics.jsonl` in the run directory, one JSON o
   parameters on the instruct task).
 - **No DoRA dropout.** The DoRA layer has no adapter dropout.
 - **Fixed comparison suite.** The run list in `compare.py` is hard-coded.
+- **RL scope.** RL runs only on the synthetic instruction task, with
+  single-turn answers and one outcome reward per answer. The reward model's
+  preferences are synthetic corruptions, not human judgments. There is no
+  value network (PPO) and no iterative reward-model retraining.
+- **RL cost.** Rollouts decode without a KV cache, about 0.75 s per GRPO
+  step for 64 answers on CPU.
 
 **Engineering and portability**
 
@@ -706,6 +921,12 @@ tinygpt/
   instruct.py    synthetic instruction data, prompt masking, batched greedy decoding, exact match
   finetune.py    CLI: python -m tinygpt.finetune
   compare.py     CLI: python -m tinygpt.compare (all methods x both tasks -> one table)
+  rewards.py     rule-based reward, preference pairs, Bradley-Terry reward model
+  rl.py          shared RL pieces: rollout batches, log-probs, KL estimate, policy evaluation
+  reward_model.py CLI: python -m tinygpt.reward_model
+  grpo.py        CLI: python -m tinygpt.grpo (Group Relative Policy Optimization)
+  dpo.py         CLI: python -m tinygpt.dpo (Direct Preference Optimization, optional NLL anchor)
+  rl_compare.py  CLI: python -m tinygpt.rl_compare (whole RL pipeline -> one table)
 tests/           tokenizer, data windows, causal mask, checkpoint reload, overfit, PEFT, instruct, CLIs
 data/            tiny_fables.txt, ship_log.txt (both CC0) + ATTRIBUTION.md
 requirements.txt, requirements-lock.txt, pyproject.toml
@@ -721,7 +942,9 @@ requirements.txt, requirements-lock.txt, pyproject.toml
 - Plot `metrics.jsonl` to see the overfitting point.
 - Sweep LoRA rank (1, 2, 4, 8, 16) and targets on the instruct task to see where capacity runs out.
 - Mix a little fables text into fine-tuning batches ("replay") and measure how much forgetting drops.
-- Preference tuning (DPO, reference ch07/04) on top of the instruction-tuned model.
+- Iterative RL: retrain the reward model on the GRPO policy's own samples (DeepSeekMath Algorithm 1).
+- A process reward (credit per correct word) instead of one outcome reward per answer.
+- A "continue SFT for the same compute" baseline next to GRPO and DPO.
 
 ## License
 

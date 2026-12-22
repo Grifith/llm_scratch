@@ -105,12 +105,24 @@ def make_response_eval_dataset(tok, examples, context_length, batch_size) -> tf.
 
 
 def batched_greedy_complete(model, tok: CharTokenizer, prompts: list[str], max_new_tokens: int = 30) -> list[str]:
-    """Greedy-decode many prompts at once with a fixed (N, context_length) input.
+    """Greedy-decode many prompts at once; returns the answers without the final newline."""
+    return batched_decode(model, tok, prompts, max_new_tokens)[0]
 
+
+def batched_decode(model, tok: CharTokenizer, prompts: list[str], max_new_tokens: int = 30,
+                   temperature: float = 0.0, rng: np.random.Generator | None = None):
+    """Decode many prompts at once with a fixed (N, context_length) input.
+
+    temperature 0 = greedy; > 0 = sample from softmax(logits / temperature) with `rng`.
     Each row is right-padded. Because of the causal mask, the logits at a
     row's last real position don't depend on the padding after it, so a
     single traced shape serves every step and every prompt length.
+
+    Returns (texts, token_ids, stopped): stopped[i] is True if row i ended
+    with the newline terminator rather than running out of tokens.
     """
+    if temperature > 0 and rng is None:
+        raise ValueError("sampling needs an rng")
     C = model.cfg.context_length
     n = len(prompts)
     buf = np.full((n, C), tok.pad_id, dtype=np.int32)
@@ -122,18 +134,28 @@ def batched_greedy_complete(model, tok: CharTokenizer, prompts: list[str], max_n
         buf[i, : len(ids)] = ids
         lengths[i] = len(ids)
     done = np.zeros(n, dtype=bool)
+    stopped = np.zeros(n, dtype=bool)
     out = [[] for _ in range(n)]
     newline = tok.stoi[END]
-    forward = tf.function(lambda t: model(t, training=False), reduce_retracing=True)
+    forward = _forward_fn(model)
     for _ in range(max_new_tokens):
-        logits = forward(tf.constant(buf)).numpy()                    # (N, C, V)
+        logits = forward(tf.constant(buf)).numpy().astype(np.float64)  # (N, C, V)
         last = logits[np.arange(n), np.minimum(lengths, C) - 1]       # (N, V): each row's last real position
         last[:, [tok.pad_id, tok.unk_id]] = -np.inf
-        nxt = last.argmax(-1)
+        if temperature > 0:
+            z = last / temperature
+            p = np.exp(z - z.max(-1, keepdims=True))
+            p /= p.sum(-1, keepdims=True)
+            nxt = np.array([rng.choice(p.shape[1], p=row) for row in p])
+        else:
+            nxt = last.argmax(-1)
         for i in range(n):
             if done[i]:
                 continue
-            if nxt[i] == newline or lengths[i] >= C:
+            if nxt[i] == newline:
+                done[i] = stopped[i] = True
+                continue
+            if lengths[i] >= C:
                 done[i] = True
                 continue
             out[i].append(int(nxt[i]))
@@ -141,7 +163,16 @@ def batched_greedy_complete(model, tok: CharTokenizer, prompts: list[str], max_n
             lengths[i] += 1
         if done.all():
             break
-    return [tok.decode(o) for o in out]
+    return [tok.decode(o) for o in out], out, stopped
+
+
+def _forward_fn(model):
+    """One traced inference function per model, reused across decode calls."""
+    fn = getattr(model, "_tinygpt_forward", None)
+    if fn is None:
+        fn = tf.function(lambda t: model(t, training=False), reduce_retracing=True)
+        model._tinygpt_forward = fn
+    return fn
 
 
 def exact_match(model, tok, examples, max_new_tokens: int = 30) -> dict:

@@ -205,7 +205,8 @@ class GPTModel(keras.Model):
             cfg.vocab_size, use_bias=False, kernel_initializer=_init(), name="lm_head"
         )
 
-    def call(self, token_ids: tf.Tensor, training: bool = False, return_attention: bool = False):
+    def call(self, token_ids: tf.Tensor, training: bool = False, return_attention: bool = False,
+             return_hidden: bool = False):
         T = tf.shape(token_ids)[1]
         tf.debugging.assert_less_equal(
             T, self.cfg.context_length, message="sequence longer than context_length"
@@ -219,7 +220,10 @@ class GPTModel(keras.Model):
             x, w = block(x, training=training, return_attention=True)
             attentions.append(w)                       # each (B, H, T, T)
 
-        logits = self.lm_head(self.final_norm(x))      # (B, T, V)
+        hidden = self.final_norm(x)                    # (B, T, C)
+        logits = self.lm_head(hidden)                  # (B, T, V)
+        if return_hidden:                              # used by the reward model's scalar head
+            return logits, hidden
         if return_attention:
             return logits, attentions
         return logits
